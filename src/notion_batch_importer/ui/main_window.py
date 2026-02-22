@@ -31,7 +31,8 @@ from PyQt6.QtWidgets import (
 
 from notion_batch_importer.models import QueuedFile
 from notion_batch_importer.notion import NotionClient, NotionClientError
-from notion_batch_importer.parsers import ConversionPlan, plan_file_conversion
+from notion_batch_importer.parsers import ConversionPlan
+from notion_batch_importer.planner import DryRunFilePlan, build_dry_run_summary
 from notion_batch_importer.storage import CredentialStore, CredentialStoreError
 
 
@@ -88,6 +89,7 @@ class MainWindow(QMainWindow):
         self.credential_store = CredentialStore()
         self.queued_files: dict[Path, QueuedFile] = {}
         self.conversion_plans: dict[Path, ConversionPlan] = {}
+        self.dry_run_file_plans: dict[Path, DryRunFilePlan] = {}
         self.selected_parent_id: str | None = None
         self.selected_parent_title: str | None = None
 
@@ -394,6 +396,7 @@ class MainWindow(QMainWindow):
                 continue
             self.queued_files[resolved] = QueuedFile(path=resolved)
             self.conversion_plans.pop(resolved, None)
+            self.dry_run_file_plans.pop(resolved, None)
             added += 1
 
         if added:
@@ -411,6 +414,7 @@ class MainWindow(QMainWindow):
                 file_path = paths[row]
                 self.queued_files.pop(file_path, None)
                 self.conversion_plans.pop(file_path, None)
+                self.dry_run_file_plans.pop(file_path, None)
 
         self._refresh_file_table()
         self.statusBar().showMessage(f"Removed {len(selected_rows)} file(s).")
@@ -420,6 +424,7 @@ class MainWindow(QMainWindow):
             return
         self.queued_files.clear()
         self.conversion_plans.clear()
+        self.dry_run_file_plans.clear()
         self._refresh_file_table()
         self.statusBar().showMessage("Queue cleared.")
 
@@ -448,55 +453,58 @@ class MainWindow(QMainWindow):
         try:
             identity = client.test_connection()
             parent = client.resolve_page_reference(self.selected_parent_id)
+            existing_child_titles = client.list_child_page_titles(parent.page_id)
         except NotionClientError as exc:
             self._show_warning(str(exc))
             return
 
-        blocks_mode_count = 0
-        attachment_mode_count = 0
-        continuation_page_count = 0
-        warning_count = 0
-        failed_count = 0
+        summary = build_dry_run_summary(list(self.queued_files.keys()), existing_child_titles)
+        self.conversion_plans.clear()
+        self.dry_run_file_plans.clear()
         file_lines: list[str] = []
 
-        for queued in self.queued_files.values():
-            plan = plan_file_conversion(queued.path)
-            self.conversion_plans[queued.path] = plan
-            queued.planned_action = plan.planned_action
+        for file_plan in summary.files:
+            queued = self.queued_files[file_plan.path]
+            conversion = file_plan.conversion
+            self.conversion_plans[file_plan.path] = conversion
+            self.dry_run_file_plans[file_plan.path] = file_plan
+            queued.planned_action = f"{conversion.planned_action} -> {file_plan.resolved_title}"
 
-            if plan.errors:
+            if conversion.errors:
                 queued.status = "Failed"
-                failed_count += 1
-            elif plan.mode == "attachment":
+            elif conversion.mode == "attachment":
                 queued.status = "Fallback"
-                attachment_mode_count += 1
             else:
                 queued.status = "Dry-run OK"
-                blocks_mode_count += 1
 
-            continuation_page_count += plan.continuation_count
-            warning_count += len(plan.warnings)
-
-            line = f"- {queued.path.name}: {plan.summary}"
-            if plan.warnings:
-                line += f" Warnings: {len(plan.warnings)}."
-            if plan.errors:
-                line += f" Errors: {len(plan.errors)}."
+            line = (
+                f"- {file_plan.path.name}: Title '{file_plan.base_title}' -> '{file_plan.resolved_title}'. "
+                f"Mode: {conversion.mode}. {conversion.summary}"
+            )
+            if file_plan.duplicate_suffix_applied:
+                line += " Duplicate suffix applied."
+            if conversion.warnings:
+                line += f" Warnings: {len(conversion.warnings)}."
+            if conversion.errors:
+                line += f" Errors: {len(conversion.errors)}."
             file_lines.append(line)
 
         self._refresh_file_table()
 
         lines = [
-            "Dry-run completed (M3 parser pipeline):",
+            "Dry-run completed (M4 planner + parser pipeline):",
             f"- Auth validated as: {identity}",
             f"- Parent page: {parent.title} [{parent.page_id}]",
             f"- Files queued: {len(self.queued_files)}",
             "- Online validation: enabled by default",
-            f"- Block conversion files: {blocks_mode_count}",
-            f"- Attachment fallback files: {attachment_mode_count}",
-            f"- Continuation pages required: {continuation_page_count}",
-            f"- Files with parser errors: {failed_count}",
-            f"- Total warnings: {warning_count}",
+            f"- Existing child page titles checked: {summary.existing_child_title_count}",
+            f"- Duplicate renames planned: {summary.duplicate_rename_count}",
+            f"- Block conversion files: {summary.block_conversion_count}",
+            f"- Attachment fallback files: {summary.attachment_fallback_count}",
+            f"- Continuation pages required: {summary.continuation_page_count}",
+            f"- Files with parser errors: {summary.error_file_count}",
+            f"- Total warnings: {summary.warning_count}",
+            f"- Total parser errors: {summary.error_count}",
             "",
             "Per-file plan:",
             *file_lines,
@@ -505,7 +513,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Dry-run completed with parser plans.")
 
     def _start_upload(self) -> None:
-        self.execution_log.append("Upload not implemented in M3. Execution engine starts in M5.")
+        self.execution_log.append("Upload not implemented in M4. Execution engine starts in M5.")
         self.progress.setValue(0)
         self.statusBar().showMessage("Upload placeholder invoked.")
 

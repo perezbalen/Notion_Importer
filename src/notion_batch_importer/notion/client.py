@@ -126,6 +126,37 @@ class NotionClient:
             url=page.get("url", ""),
         )
 
+    def list_child_page_titles(self, parent_page_id: str, max_results: int = 500) -> list[str]:
+        normalized_page_id = self.normalize_page_id(parent_page_id)
+        results: list[str] = []
+        next_cursor: str | None = None
+
+        while len(results) < max_results:
+            request: dict[str, str | int] = {"block_id": normalized_page_id, "page_size": 100}
+            if next_cursor:
+                request["start_cursor"] = next_cursor
+
+            try:
+                response = self.client.blocks.children.list(**request)
+            except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
+                raise self._translate_error(exc, "Failed to list child pages under parent") from exc
+
+            for block in response.get("results", []):
+                if block.get("type") != "child_page":
+                    continue
+                title = block.get("child_page", {}).get("title", "").strip() or "Untitled"
+                results.append(title)
+                if len(results) >= max_results:
+                    break
+
+            if not response.get("has_more"):
+                break
+            next_cursor = response.get("next_cursor")
+            if not next_cursor:
+                break
+
+        return results
+
     @classmethod
     def normalize_page_id(cls, value: str) -> str:
         if not value.strip():
