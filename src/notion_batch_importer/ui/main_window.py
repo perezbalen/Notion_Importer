@@ -110,16 +110,32 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready")
 
     def _build_ui(self) -> None:
-        tabs = QTabWidget()
-        tabs.addTab(self._build_tab_page(self._build_credentials_group()), "Credentials")
-        tabs.addTab(self._build_tab_page(self._build_parent_group()), "Parent Page")
-        tabs.addTab(self._build_tab_page(self._build_files_group(), expand=True), "File Queue")
-        tabs.addTab(self._build_tab_page(self._build_dry_run_group(), expand=True), "Dry-Run")
-        tabs.addTab(self._build_tab_page(self._build_execution_group(), expand=True), "Execution")
-        self.setCentralWidget(tabs)
+        self.tab_widget = QTabWidget()
+        self.credentials_tab_index = self.tab_widget.addTab(
+            self._build_tab_page(self._build_credentials_group()),
+            "Credentials",
+        )
+        self.parent_tab_index = self.tab_widget.addTab(
+            self._build_tab_page(self._build_parent_group()),
+            "Parent Page",
+        )
+        self.file_queue_tab_index = self.tab_widget.addTab(
+            self._build_tab_page(self._build_files_group(), expand=True),
+            "File Queue",
+        )
+        self.dry_run_tab_index = self.tab_widget.addTab(
+            self._build_tab_page(self._build_dry_run_group(), expand=True),
+            "Dry-Run",
+        )
+        self.execution_tab_index = self.tab_widget.addTab(
+            self._build_tab_page(self._build_execution_group(), expand=True),
+            "Execution",
+        )
+        self.tab_widget.setCurrentIndex(self.parent_tab_index)
+        self.setCentralWidget(self.tab_widget)
 
     def _build_menu_bar(self) -> None:
-        help_action = QAction("help", self)
+        help_action = QAction("Help", self)
         help_action.triggered.connect(self._show_workflow_help)
         self.menuBar().addAction(help_action)
 
@@ -220,9 +236,13 @@ class MainWindow(QMainWindow):
         self.file_table.setHorizontalHeaderLabels(["File", "Extension", "Planned Action", "Status"])
         self.file_table.horizontalHeader().setStretchLastSection(True)
 
+        self.queue_upload_button = QPushButton("Start Upload")
+        self.queue_upload_button.clicked.connect(self._start_upload_from_file_queue)
+
         layout.addWidget(self.drop_area)
         layout.addLayout(action_row)
         layout.addWidget(self.file_table, stretch=1)
+        layout.addWidget(self.queue_upload_button)
         return panel
 
     def _build_dry_run_group(self) -> QWidget:
@@ -662,6 +682,10 @@ class MainWindow(QMainWindow):
         self.execution_thread = thread
         thread.start()
 
+    def _start_upload_from_file_queue(self) -> None:
+        self.tab_widget.setCurrentIndex(self.execution_tab_index)
+        self.upload_button.click()
+
     def _on_execution_progress(self, current: int, total: int) -> None:
         if total <= 0:
             self.progress.setValue(0)
@@ -783,8 +807,9 @@ class MainWindow(QMainWindow):
         dialog.resize(900, 620)
 
         layout = QVBoxLayout(dialog)
-        text = QTextEdit()
+        text = QTextBrowser()
         text.setReadOnly(True)
+        text.setOpenExternalLinks(True)
 
         workflow_path = self._resolve_workflow_path()
         if workflow_path.exists():
@@ -795,7 +820,7 @@ class MainWindow(QMainWindow):
         else:
             workflow_contents = f"Could not find {self.WORKFLOW_FILE_NAME} at:\n{workflow_path}"
 
-        text.setPlainText(workflow_contents)
+        text.setMarkdown(workflow_contents)
 
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         button_box.rejected.connect(dialog.reject)
