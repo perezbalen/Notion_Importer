@@ -1,6 +1,6 @@
 ## Notion Batch Importer
 
-M4 scaffold for a PyQt6 desktop app that batch-imports local files into Notion.
+M5 scaffold for a PyQt6 desktop app that batch-imports local files into Notion.
 
 ### Run (uv)
 
@@ -8,7 +8,7 @@ M4 scaffold for a PyQt6 desktop app that batch-imports local files into Notion.
 uv run notion-batch-importer
 ```
 
-### Current Scope (M4)
+### Current Scope (M5)
 
 - Credentials section (save/load token to keychain, live Notion connection test)
 - Parent page selection (live search + manual URL/ID resolve)
@@ -23,7 +23,9 @@ uv run notion-batch-importer
 - `.docx` -> text extraction + block conversion
 - `.doc` -> best-effort text extraction + fallback handling
 - Unsupported extensions -> text decode attempt, otherwise attachment fallback
-- Execution panel placeholder
+- Background batch execution worker with per-file progress and logs
+- Retry/backoff for transient Notion API failures and rate limiting
+- Automatic run report export to `reports/` as JSON + CSV
 
 ### Dependencies
 

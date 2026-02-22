@@ -1,0 +1,36 @@
+{
+  "parent_page_id": "30c637a6-88e6-804d-91e7-df63bc7161ff",
+  "parent_page_title": "BBW 2",
+  "total_files": 2,
+  "success_count": 2,
+  "failure_count": 0,
+  "warning_count": 0,
+  "started_at_iso": "2026-02-22T04:20:09.729153+00:00",
+  "finished_at_iso": "2026-02-22T04:20:16.360790+00:00",
+  "results": [
+    {
+      "path": "E:\\Repos\\perezbalen\\Codex_BBW_Writer\\script\\scenes\\002.fountain.md",
+      "resolved_title": "002.fountain",
+      "status": "success",
+      "mode": "blocks",
+      "page_id": "30f637a6-88e6-81d0-b61a-d2bf9da1994d",
+      "page_url": "https://www.notion.so/002-fountain-30f637a688e681d0b61ad2bf9da1994d",
+      "continuation_pages_created": 0,
+      "message": "Page(s) created with converted blocks.",
+      "warnings": [],
+      "errors": []
+    },
+    {
+      "path": "E:\\Repos\\perezbalen\\Codex_BBW_Writer\\script\\scenes\\003.fountain.md",
+      "resolved_title": "003.fountain",
+      "status": "success",
+      "mode": "blocks",
+      "page_id": "30f637a6-88e6-81d7-9d71-faad7b76f526",
+      "page_url": "https://www.notion.so/003-fountain-30f637a688e681d79d71faad7b76f526",
+      "continuation_pages_created": 0,
+      "message": "Page(s) created with converted blocks.",
+      "warnings": [],
+      "errors": []
+    }
+  ]
+}

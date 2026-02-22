@@ -3,15 +3,14 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import QUrl, Qt, pyqtSignal
-from PyQt6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent
+from PyQt6.QtCore import QSettings, QThread, QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent
 from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -21,6 +20,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QProgressBar,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from notion_batch_importer.models import QueuedFile
 from notion_batch_importer.notion import NotionClient, NotionClientError
+from notion_batch_importer.executor import ExecutionReport, ExecutionWorker, FileExecutionResult
 from notion_batch_importer.parsers import ConversionPlan
 from notion_batch_importer.planner import DryRunFilePlan, build_dry_run_summary
 from notion_batch_importer.storage import CredentialStore, CredentialStoreError
@@ -49,12 +50,11 @@ class DropArea(QFrame):
         layout = QVBoxLayout(self)
         label = QLabel("Drag and drop files here")
         label.setObjectName("dropLabel")
-        label.setStyleSheet("font-size: 16px; font-weight: 600;")
         label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(label)
 
         hint = QLabel("Supports .md, .txt, .fountain, .csv, .doc, .docx and more")
-        hint.setStyleSheet("color: #555;")
+        hint.setObjectName("dropHint")
         hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(hint)
 
@@ -80,6 +80,8 @@ class MainWindow(QMainWindow):
     NOTION_CREATE_INTEGRATION_DOC_URL = "https://developers.notion.com/docs/create-a-notion-integration"
     NOTION_AUTH_REFERENCE_URL = "https://developers.notion.com/reference/authentication"
     NOTION_NEW_INTEGRATION_URL = "https://www.notion.so/profile/integrations/internal/form/new-integration"
+    WINDOW_SETTINGS_FILE = ".notion_batch_importer.ini"
+    WORKFLOW_FILE_NAME = "WORKFLOW.md"
 
     def __init__(self) -> None:
         super().__init__()
@@ -92,26 +94,46 @@ class MainWindow(QMainWindow):
         self.dry_run_file_plans: dict[Path, DryRunFilePlan] = {}
         self.selected_parent_id: str | None = None
         self.selected_parent_title: str | None = None
+        self.execution_thread: QThread | None = None
+        self.execution_worker: ExecutionWorker | None = None
+        self.last_execution_report: ExecutionReport | None = None
+        self.window_settings_path = Path.home() / self.WINDOW_SETTINGS_FILE
+        self.window_settings = QSettings(
+            str(self.window_settings_path),
+            QSettings.Format.IniFormat,
+        )
 
         self._build_ui()
+        self._build_menu_bar()
+        self._restore_window_geometry()
         self._load_saved_token(silent=True)
         self.statusBar().showMessage("Ready")
 
     def _build_ui(self) -> None:
-        root = QWidget()
-        root_layout = QVBoxLayout(root)
+        tabs = QTabWidget()
+        tabs.addTab(self._build_tab_page(self._build_credentials_group()), "Credentials")
+        tabs.addTab(self._build_tab_page(self._build_parent_group()), "Parent Page")
+        tabs.addTab(self._build_tab_page(self._build_files_group(), expand=True), "File Queue")
+        tabs.addTab(self._build_tab_page(self._build_dry_run_group(), expand=True), "Dry-Run")
+        tabs.addTab(self._build_tab_page(self._build_execution_group(), expand=True), "Execution")
+        self.setCentralWidget(tabs)
 
-        root_layout.addWidget(self._build_credentials_group())
-        root_layout.addWidget(self._build_parent_group())
-        root_layout.addWidget(self._build_files_group(), stretch=1)
-        root_layout.addWidget(self._build_dry_run_group())
-        root_layout.addWidget(self._build_execution_group())
+    def _build_menu_bar(self) -> None:
+        help_action = QAction("help", self)
+        help_action.triggered.connect(self._show_workflow_help)
+        self.menuBar().addAction(help_action)
 
-        self.setCentralWidget(root)
+    def _build_tab_page(self, content: QWidget, expand: bool = False) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(content, stretch=1 if expand else 0)
+        if not expand:
+            layout.addStretch(1)
+        return page
 
-    def _build_credentials_group(self) -> QGroupBox:
-        box = QGroupBox("Credentials")
-        layout = QGridLayout(box)
+    def _build_credentials_group(self) -> QWidget:
+        panel = QWidget()
+        layout = QGridLayout(panel)
 
         self.token_input = QLineEdit()
         self.token_input.setPlaceholderText("Notion internal token (ntn_...)")
@@ -132,14 +154,14 @@ class MainWindow(QMainWindow):
         layout.addWidget(load_button, 1, 2)
         layout.addWidget(test_button, 1, 3)
         layout.addWidget(self.connection_status, 2, 1, 1, 3)
-        return box
+        return panel
 
-    def _build_parent_group(self) -> QGroupBox:
-        box = QGroupBox("Parent Page Selection")
-        layout = QGridLayout(box)
+    def _build_parent_group(self) -> QWidget:
+        panel = QWidget()
+        layout = QGridLayout(panel)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search pages shared with your integration")
+        self.search_input.setPlaceholderText("Search pages shared with your integration (leave blank for all)")
         search_button = QPushButton("Search")
         search_button.clicked.connect(self._search_parent_pages)
 
@@ -161,19 +183,21 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("Search"), 0, 0)
         layout.addWidget(self.search_input, 0, 1)
         layout.addWidget(search_button, 0, 2)
-        layout.addWidget(self.search_results, 1, 1, 2, 2)
-        layout.addWidget(QLabel("Manual"), 3, 0)
-        layout.addWidget(self.manual_parent_input, 3, 1)
-        layout.addWidget(use_manual_button, 3, 2)
-        layout.addWidget(QLabel("Test"), 4, 0)
-        layout.addWidget(self.test_child_title_input, 4, 1)
-        layout.addWidget(create_test_child_button, 4, 2)
-        layout.addWidget(self.parent_status, 5, 1, 1, 2)
-        return box
+        layout.addWidget(self.search_results, 1, 1, 1, 2)
+        layout.addWidget(QLabel("Manual"), 2, 0)
+        layout.addWidget(self.manual_parent_input, 2, 1)
+        layout.addWidget(use_manual_button, 2, 2)
+        layout.addWidget(QLabel("Test"), 3, 0)
+        layout.addWidget(self.test_child_title_input, 3, 1)
+        layout.addWidget(create_test_child_button, 3, 2)
+        layout.addWidget(self.parent_status, 4, 1, 1, 2)
+        layout.setColumnStretch(1, 1)
+        layout.setRowStretch(1, 1)
+        return panel
 
-    def _build_files_group(self) -> QGroupBox:
-        box = QGroupBox("File Queue")
-        layout = QVBoxLayout(box)
+    def _build_files_group(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
 
         self.drop_area = DropArea()
         self.drop_area.files_dropped.connect(self._add_files)
@@ -199,11 +223,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.drop_area)
         layout.addLayout(action_row)
         layout.addWidget(self.file_table, stretch=1)
-        return box
+        return panel
 
-    def _build_dry_run_group(self) -> QGroupBox:
-        box = QGroupBox("Dry-Run")
-        layout = QVBoxLayout(box)
+    def _build_dry_run_group(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
 
         self.dry_run_button = QPushButton("Run Dry-Run (Online Validation)")
         self.dry_run_button.clicked.connect(self._run_dry_run)
@@ -213,11 +237,11 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.dry_run_button)
         layout.addWidget(self.dry_run_output)
-        return box
+        return panel
 
-    def _build_execution_group(self) -> QGroupBox:
-        box = QGroupBox("Execution")
-        layout = QVBoxLayout(box)
+    def _build_execution_group(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
 
         self.upload_button = QPushButton("Start Upload")
         self.upload_button.clicked.connect(self._start_upload)
@@ -233,7 +257,41 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.upload_button)
         layout.addWidget(self.progress)
         layout.addWidget(self.execution_log)
-        return box
+        return panel
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._save_window_geometry()
+        super().closeEvent(event)
+
+    def _read_window_setting_int(self, key: str) -> int | None:
+        value = self.window_settings.value(key)
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _restore_window_geometry(self) -> None:
+        x = self._read_window_setting_int("window/x")
+        y = self._read_window_setting_int("window/y")
+        width = self._read_window_setting_int("window/width")
+        height = self._read_window_setting_int("window/height")
+
+        if x is None or y is None or width is None or height is None:
+            return
+        if width <= 0 or height <= 0:
+            return
+
+        self.resize(width, height)
+        self.move(x, y)
+
+    def _save_window_geometry(self) -> None:
+        self.window_settings.setValue("window/x", self.x())
+        self.window_settings.setValue("window/y", self.y())
+        self.window_settings.setValue("window/width", self.width())
+        self.window_settings.setValue("window/height", self.height())
+        self.window_settings.sync()
 
     def _save_token(self) -> None:
         token = self.token_input.text().strip()
@@ -285,9 +343,6 @@ class MainWindow(QMainWindow):
 
     def _search_parent_pages(self) -> None:
         query = self.search_input.text().strip()
-        if not query:
-            self._show_warning("Enter a search query.")
-            return
 
         client = self._build_notion_client()
         if not client:
@@ -312,10 +367,13 @@ class MainWindow(QMainWindow):
             self.search_results.addItem(item)
 
         if not results:
-            self.parent_status.setText("No results found.")
+            self.parent_status.setText("No pages found.")
             return
 
-        self.parent_status.setText(f"Found {len(results)} result(s). Select one.")
+        if query:
+            self.parent_status.setText(f"Found {len(results)} result(s) for '{query}'. Select one.")
+            return
+        self.parent_status.setText(f"Found {len(results)} page(s). Select one.")
 
     def _select_search_result(self) -> None:
         item = self.search_results.currentItem()
@@ -389,6 +447,9 @@ class MainWindow(QMainWindow):
         self._add_files([Path(path) for path in files])
 
     def _add_files(self, paths: list[Path]) -> None:
+        if self.execution_thread and self.execution_thread.isRunning():
+            self._show_warning("Cannot add files while upload is running.")
+            return
         added = 0
         for path in paths:
             resolved = path.resolve()
@@ -404,6 +465,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Added {added} file(s). Queue size: {len(self.queued_files)}")
 
     def _remove_selected_files(self) -> None:
+        if self.execution_thread and self.execution_thread.isRunning():
+            self._show_warning("Cannot remove files while upload is running.")
+            return
         selected_rows = sorted({item.row() for item in self.file_table.selectedItems()}, reverse=True)
         if not selected_rows:
             return
@@ -420,6 +484,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Removed {len(selected_rows)} file(s).")
 
     def _clear_files(self) -> None:
+        if self.execution_thread and self.execution_thread.isRunning():
+            self._show_warning("Cannot clear queue while upload is running.")
+            return
         if not self.queued_files:
             return
         self.queued_files.clear()
@@ -440,6 +507,9 @@ class MainWindow(QMainWindow):
         self.file_table.resizeColumnsToContents()
 
     def _run_dry_run(self) -> None:
+        if self.execution_thread and self.execution_thread.isRunning():
+            self._show_warning("Dry-run is disabled while upload is running.")
+            return
         if not self.queued_files:
             self._show_warning("Queue is empty.")
             return
@@ -492,7 +562,7 @@ class MainWindow(QMainWindow):
         self._refresh_file_table()
 
         lines = [
-            "Dry-run completed (M4 planner + parser pipeline):",
+            "Dry-run completed (M5 planner + parser pipeline):",
             f"- Auth validated as: {identity}",
             f"- Parent page: {parent.title} [{parent.page_id}]",
             f"- Files queued: {len(self.queued_files)}",
@@ -513,9 +583,140 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Dry-run completed with parser plans.")
 
     def _start_upload(self) -> None:
-        self.execution_log.append("Upload not implemented in M4. Execution engine starts in M5.")
+        if self.execution_thread and self.execution_thread.isRunning():
+            self._show_warning("Upload is already running.")
+            return
+        if not self.queued_files:
+            self._show_warning("Queue is empty.")
+            return
+        if not self.selected_parent_id:
+            self._show_warning("Select a parent page first.")
+            return
+
+        token = self.token_input.text().strip()
+        if not token:
+            self._show_warning("Enter a token first.")
+            return
+
+        if not self.dry_run_file_plans:
+            self.execution_log.append("No dry-run plans available. Running dry-run now...")
+            self._run_dry_run()
+            if not self.dry_run_file_plans:
+                self._show_warning("Dry-run failed or produced no plans. Fix issues and try again.")
+                return
+
+        ordered_plans: list[DryRunFilePlan] = []
+        missing_paths: list[Path] = []
+        for path in self.queued_files.keys():
+            plan = self.dry_run_file_plans.get(path)
+            if not plan:
+                missing_paths.append(path)
+                continue
+            ordered_plans.append(plan)
+
+        if missing_paths:
+            self._show_warning(
+                "Some files are missing dry-run plans. Run dry-run again.\n"
+                + "\n".join(f"- {path.name}" for path in missing_paths[:10])
+            )
+            return
+
+        for plan in ordered_plans:
+            queued = self.queued_files.get(plan.path)
+            if queued and queued.status != "Failed":
+                queued.status = "Uploading"
+        self._refresh_file_table()
+
         self.progress.setValue(0)
-        self.statusBar().showMessage("Upload placeholder invoked.")
+        self.execution_log.append(
+            f"Starting upload for {len(ordered_plans)} file(s) under parent [{self.selected_parent_id}]..."
+        )
+        self.statusBar().showMessage("Upload started.")
+        self.upload_button.setEnabled(False)
+        self.dry_run_button.setEnabled(False)
+
+        thread = QThread(self)
+        worker = ExecutionWorker(
+            token=token,
+            parent_page_id=self.selected_parent_id,
+            parent_page_title=self.selected_parent_title or "Unknown Parent",
+            file_plans=ordered_plans,
+            report_dir=Path.cwd() / "reports",
+        )
+        worker.moveToThread(thread)
+
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_execution_progress)
+        worker.log_message.connect(self._on_execution_log)
+        worker.file_finished.connect(self._on_execution_file_finished)
+        worker.completed.connect(self._on_execution_completed)
+        worker.failed.connect(self._on_execution_failed)
+
+        worker.completed.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._on_execution_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+
+        self.execution_worker = worker
+        self.execution_thread = thread
+        thread.start()
+
+    def _on_execution_progress(self, current: int, total: int) -> None:
+        if total <= 0:
+            self.progress.setValue(0)
+            return
+        percent = int((current / total) * 100)
+        self.progress.setValue(max(0, min(100, percent)))
+        self.statusBar().showMessage(f"Uploading... {current}/{total}")
+
+    def _on_execution_log(self, message: str) -> None:
+        self.execution_log.append(message)
+
+    def _on_execution_file_finished(self, result: FileExecutionResult) -> None:
+        queued = self.queued_files.get(result.path)
+        if queued:
+            if result.status == "success":
+                queued.status = "Success"
+            else:
+                queued.status = "Failed"
+        self._refresh_file_table()
+
+        if result.status == "success":
+            target = result.page_url or result.page_id or "unknown page"
+            self.execution_log.append(f"Completed {result.path.name} -> {target}")
+        else:
+            self.execution_log.append(f"Failed {result.path.name}: {result.message}")
+
+    def _on_execution_completed(self, report: ExecutionReport) -> None:
+        self.last_execution_report = report
+        self.progress.setValue(100)
+        self.upload_button.setEnabled(True)
+        self.dry_run_button.setEnabled(True)
+
+        self.execution_log.append(
+            f"Upload finished. Success: {report.success_count}, Failed: {report.failure_count}, "
+            f"Warnings: {report.warning_count}"
+        )
+        if report.report_json_path:
+            self.execution_log.append(f"JSON report: {report.report_json_path}")
+        if report.report_csv_path:
+            self.execution_log.append(f"CSV report: {report.report_csv_path}")
+
+        self.statusBar().showMessage(
+            f"Upload completed. {report.success_count} success, {report.failure_count} failed."
+        )
+
+    def _on_execution_failed(self, error_message: str) -> None:
+        self.upload_button.setEnabled(True)
+        self.dry_run_button.setEnabled(True)
+        self.execution_log.append(f"Execution worker failed: {error_message}")
+        self.statusBar().showMessage("Upload failed to start or crashed.")
+        self._show_warning(f"Execution failed: {error_message}")
+
+    def _on_execution_thread_finished(self) -> None:
+        self.execution_thread = None
+        self.execution_worker = None
 
     def _build_notion_client(self) -> NotionClient | None:
         token = self.token_input.text().strip()
@@ -575,6 +776,42 @@ class MainWindow(QMainWindow):
         layout.addWidget(button_box)
 
         dialog.exec()
+
+    def _show_workflow_help(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Help")
+        dialog.resize(900, 620)
+
+        layout = QVBoxLayout(dialog)
+        text = QTextEdit()
+        text.setReadOnly(True)
+
+        workflow_path = self._resolve_workflow_path()
+        if workflow_path.exists():
+            try:
+                workflow_contents = workflow_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                workflow_contents = f"Failed to read {workflow_path}:\n{exc}"
+        else:
+            workflow_contents = f"Could not find {self.WORKFLOW_FILE_NAME} at:\n{workflow_path}"
+
+        text.setPlainText(workflow_contents)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        button_box.rejected.connect(dialog.reject)
+
+        layout.addWidget(text)
+        layout.addWidget(button_box)
+        dialog.exec()
+
+    def _resolve_workflow_path(self) -> Path:
+        root_candidate = Path(__file__).resolve().parents[3] / self.WORKFLOW_FILE_NAME
+        if root_candidate.exists():
+            return root_candidate
+        cwd_candidate = Path.cwd() / self.WORKFLOW_FILE_NAME
+        if cwd_candidate.exists():
+            return cwd_candidate
+        return root_candidate
 
     def _open_url(self, url: str) -> None:
         QDesktopServices.openUrl(QUrl(url))

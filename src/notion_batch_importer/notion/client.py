@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+import mimetypes
+from pathlib import Path
 import re
+import time
+from typing import Any
 
 from notion_client import Client as SDKClient
 from notion_client.errors import (
@@ -32,6 +37,10 @@ class PageReference:
 
 class NotionClient:
     NOTION_VERSION = "2025-09-03"
+    MAX_RETRIES = 5
+    INITIAL_BACKOFF_SECONDS = 1.0
+    MAX_BACKOFF_SECONDS = 15.0
+    MAX_BLOCKS_PER_APPEND = 100
     _PAGE_ID_RE = re.compile(
         r"([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
     )
@@ -44,7 +53,7 @@ class NotionClient:
 
     def test_connection(self) -> str:
         try:
-            me = self.client.users.me()
+            me = self._call_with_retry(self.client.users.me)
         except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
             raise self._translate_error(exc, "Connection test failed") from exc
 
@@ -54,14 +63,17 @@ class NotionClient:
 
     def search_parent_pages(self, query: str) -> list[PageSearchResult]:
         query = query.strip()
-        if not query:
-            return []
+        request: dict[str, Any] = {
+            "filter": {"value": "page", "property": "object"},
+            "page_size": 25,
+        }
+        if query:
+            request["query"] = query
 
         try:
-            response = self.client.search(
-                query=query,
-                filter={"value": "page", "property": "object"},
-                page_size=25,
+            response = self._call_with_retry(
+                self.client.search,
+                **request,
             )
         except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
             raise self._translate_error(exc, "Search failed") from exc
@@ -86,7 +98,7 @@ class NotionClient:
     def resolve_page_reference(self, page_id_or_url: str) -> PageReference:
         normalized_page_id = self.normalize_page_id(page_id_or_url)
         try:
-            page = self.client.pages.retrieve(page_id=normalized_page_id)
+            page = self._call_with_retry(self.client.pages.retrieve, page_id=normalized_page_id)
         except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
             raise self._translate_error(exc, "Failed to resolve parent page") from exc
 
@@ -116,7 +128,7 @@ class NotionClient:
             },
         }
         try:
-            page = self.client.pages.create(**payload)
+            page = self._call_with_retry(self.client.pages.create, **payload)
         except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
             raise self._translate_error(exc, "Failed to create child page") from exc
 
@@ -137,7 +149,7 @@ class NotionClient:
                 request["start_cursor"] = next_cursor
 
             try:
-                response = self.client.blocks.children.list(**request)
+                response = self._call_with_retry(self.client.blocks.children.list, **request)
             except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
                 raise self._translate_error(exc, "Failed to list child pages under parent") from exc
 
@@ -156,6 +168,65 @@ class NotionClient:
                 break
 
         return results
+
+    def append_child_blocks(self, block_id: str, blocks: list[dict], chunk_size: int = MAX_BLOCKS_PER_APPEND) -> None:
+        normalized_block_id = self.normalize_page_id(block_id)
+        if not blocks:
+            return
+
+        effective_chunk_size = max(1, min(chunk_size, self.MAX_BLOCKS_PER_APPEND))
+        for index in range(0, len(blocks), effective_chunk_size):
+            chunk = blocks[index : index + effective_chunk_size]
+            try:
+                self._call_with_retry(self.client.blocks.children.append, block_id=normalized_block_id, children=chunk)
+            except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
+                raise self._translate_error(exc, "Failed to append blocks") from exc
+
+    def upload_file(self, path: Path) -> str:
+        if not path.exists() or not path.is_file():
+            raise NotionClientError(f"File does not exist: {path}")
+
+        content_type, _ = mimetypes.guess_type(path.name)
+        if not content_type:
+            content_type = "application/octet-stream"
+
+        try:
+            create_response = self._call_with_retry(
+                self.client.file_uploads.create,
+                mode="single_part",
+                filename=path.name,
+                content_type=content_type,
+            )
+            file_upload_id = create_response.get("id", "")
+            if not file_upload_id:
+                raise NotionClientError("File upload create response did not include an ID.")
+
+            with path.open("rb") as handle:
+                self._call_with_retry(self.client.file_uploads.send, file_upload_id=file_upload_id, file=handle)
+
+            self._call_with_retry(self.client.file_uploads.complete, file_upload_id=file_upload_id)
+            return file_upload_id
+        except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
+            raise self._translate_error(exc, "Failed to upload file") from exc
+
+    def append_uploaded_file_block(self, page_id: str, file_upload_id: str, caption: str | None = None) -> None:
+        normalized_page_id = self.normalize_page_id(page_id)
+        payload = {
+            "type": "file",
+            "file": {
+                "type": "file_upload",
+                "file_upload": {"id": file_upload_id},
+                "caption": (
+                    [{"type": "text", "text": {"content": caption[:2000]}}]
+                    if caption and caption.strip()
+                    else []
+                ),
+            },
+        }
+        try:
+            self._call_with_retry(self.client.blocks.children.append, block_id=normalized_page_id, children=[payload])
+        except (APIResponseError, HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError) as exc:
+            raise self._translate_error(exc, "Failed to attach uploaded file block") from exc
 
     @classmethod
     def normalize_page_id(cls, value: str) -> str:
@@ -202,3 +273,33 @@ class NotionClient:
         if isinstance(exc, UnknownHTTPResponseError):
             return NotionClientError(f"{prefix}: unknown HTTP response error.")
         return NotionClientError(f"{prefix}: {exc}")
+
+    def _call_with_retry(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        attempt = 0
+        backoff = self.INITIAL_BACKOFF_SECONDS
+        while True:
+            try:
+                return func(*args, **kwargs)
+            except APIResponseError as exc:
+                if exc.status != 429 or attempt >= self.MAX_RETRIES:
+                    raise
+                sleep_for = self._extract_retry_after(exc) or backoff
+            except (HTTPResponseError, RequestTimeoutError, UnknownHTTPResponseError):
+                if attempt >= self.MAX_RETRIES:
+                    raise
+                sleep_for = backoff
+
+            time.sleep(max(0.0, sleep_for))
+            attempt += 1
+            backoff = min(backoff * 2, self.MAX_BACKOFF_SECONDS)
+
+    @staticmethod
+    def _extract_retry_after(exc: APIResponseError) -> float | None:
+        try:
+            raw = exc.headers.get("retry-after")
+            if raw is None:
+                return None
+            value = float(raw)
+            return max(0.0, value)
+        except Exception:  # noqa: BLE001
+            return None
