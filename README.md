@@ -1,20 +1,26 @@
 ## Notion Batch Importer
 
-M1 scaffold for a PyQt6 desktop app that batch-imports local files into Notion.
+M3 scaffold for a PyQt6 desktop app that batch-imports local files into Notion.
 
 ### Run (uv)
 
 ```bash
-UV_CACHE_DIR=/tmp/uv-cache /home/perezbalen/.local/bin/uv run notion-batch-importer
+uv run notion-batch-importer
 ```
 
-### Current M1 Scope
+### Current Scope (M3)
 
-- PyQt6 GUI shell:
-- Credentials section (save/load token to keychain, test connection stub)
-- Parent page selection (search stub + manual URL/ID input)
+- Credentials section (save/load token to keychain, live Notion connection test)
+- Parent page selection (live search + manual URL/ID resolve)
+- Test child page creation under selected parent
 - Drag-and-drop multi-file queue
-- Dry-run panel placeholder
+- Dry-run with online Notion validation + parser-based per-file planning
+- `.md` / `.txt` -> markdown-like blocks
+- `.fountain` -> markdown conversion then blocks
+- `.csv` -> Notion table blocks with continuation-page splitting
+- `.docx` -> text extraction + block conversion
+- `.doc` -> best-effort text extraction + fallback handling
+- Unsupported extensions -> text decode attempt, otherwise attachment fallback
 - Execution panel placeholder
 
 ### Dependencies

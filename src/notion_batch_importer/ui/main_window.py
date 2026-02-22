@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QDragEnterEvent, QDropEvent
+from PyQt6.QtCore import QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent
 from PyQt6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -13,12 +16,14 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QProgressBar,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -26,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from notion_batch_importer.models import QueuedFile
 from notion_batch_importer.notion import NotionClient, NotionClientError
+from notion_batch_importer.parsers import ConversionPlan, plan_file_conversion
 from notion_batch_importer.storage import CredentialStore, CredentialStoreError
 
 
@@ -69,6 +75,11 @@ class DropArea(QFrame):
 
 
 class MainWindow(QMainWindow):
+    NOTION_AUTH_GUIDE_URL = "https://developers.notion.com/guides/get-started/authorization"
+    NOTION_CREATE_INTEGRATION_DOC_URL = "https://developers.notion.com/docs/create-a-notion-integration"
+    NOTION_AUTH_REFERENCE_URL = "https://developers.notion.com/reference/authentication"
+    NOTION_NEW_INTEGRATION_URL = "https://www.notion.so/profile/integrations/internal/form/new-integration"
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Notion Batch Importer")
@@ -76,10 +87,12 @@ class MainWindow(QMainWindow):
 
         self.credential_store = CredentialStore()
         self.queued_files: dict[Path, QueuedFile] = {}
+        self.conversion_plans: dict[Path, ConversionPlan] = {}
         self.selected_parent_id: str | None = None
         self.selected_parent_title: str | None = None
 
         self._build_ui()
+        self._load_saved_token(silent=True)
         self.statusBar().showMessage("Ready")
 
     def _build_ui(self) -> None:
@@ -136,6 +149,11 @@ class MainWindow(QMainWindow):
         use_manual_button = QPushButton("Use Manual ID/URL")
         use_manual_button.clicked.connect(self._use_manual_parent)
 
+        self.test_child_title_input = QLineEdit()
+        self.test_child_title_input.setPlaceholderText("Optional test child page title")
+        create_test_child_button = QPushButton("Create Test Child Page")
+        create_test_child_button.clicked.connect(self._create_test_child_page)
+
         self.parent_status = QLabel("No parent selected")
 
         layout.addWidget(QLabel("Search"), 0, 0)
@@ -145,7 +163,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("Manual"), 3, 0)
         layout.addWidget(self.manual_parent_input, 3, 1)
         layout.addWidget(use_manual_button, 3, 2)
-        layout.addWidget(self.parent_status, 4, 1, 1, 2)
+        layout.addWidget(QLabel("Test"), 4, 0)
+        layout.addWidget(self.test_child_title_input, 4, 1)
+        layout.addWidget(create_test_child_button, 4, 2)
+        layout.addWidget(self.parent_status, 5, 1, 1, 2)
         return box
 
     def _build_files_group(self) -> QGroupBox:
@@ -215,7 +236,8 @@ class MainWindow(QMainWindow):
     def _save_token(self) -> None:
         token = self.token_input.text().strip()
         if not token:
-            self._show_warning("Token is empty.")
+            self._open_url(self.NOTION_AUTH_GUIDE_URL)
+            self._show_token_setup_help()
             return
         try:
             self.credential_store.save_token(token)
@@ -227,47 +249,47 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Token saved.")
 
     def _load_token(self) -> None:
+        self._load_saved_token(silent=False)
+
+    def _load_saved_token(self, silent: bool) -> None:
         try:
             token = self.credential_store.load_token()
         except CredentialStoreError as exc:
-            self._show_warning(f"Failed to load token: {exc}")
+            if not silent:
+                self._show_warning(f"Failed to load token: {exc}")
             return
 
         if not token:
-            self._show_warning("No saved token found.")
+            if not silent:
+                self._show_warning("No saved token found.")
             return
 
         self.token_input.setText(token)
         self.connection_status.setText("Token loaded from keychain.")
-        self.statusBar().showMessage("Token loaded.")
+        self.statusBar().showMessage("Saved token loaded.")
 
     def _test_connection(self) -> None:
-        token = self.token_input.text().strip()
-        if not token:
-            self._show_warning("Enter a token first.")
+        client = self._build_notion_client()
+        if not client:
             return
-
-        client = NotionClient(token)
         try:
-            client.test_connection()
+            identity = client.test_connection()
         except NotionClientError as exc:
             self.connection_status.setText(f"Connection failed: {exc}")
             return
 
-        self.connection_status.setText("Connection test passed (M1 stub).")
+        self.connection_status.setText(f"Connected as: {identity}")
         self.statusBar().showMessage("Connection test passed.")
 
     def _search_parent_pages(self) -> None:
-        token = self.token_input.text().strip()
         query = self.search_input.text().strip()
-        if not token:
-            self._show_warning("Enter token before searching.")
-            return
         if not query:
             self._show_warning("Enter a search query.")
             return
 
-        client = NotionClient(token)
+        client = self._build_notion_client()
+        if not client:
+            return
         self.search_results.clear()
         try:
             results = client.search_parent_pages(query)
@@ -275,8 +297,17 @@ class MainWindow(QMainWindow):
             self._show_warning(str(exc))
             return
 
-        for item in results:
-            self.search_results.addItem(f"{item.title} ({item.page_id})")
+        for result in results:
+            item = QListWidgetItem(f"{result.title} [{result.page_id}]")
+            item.setData(
+                Qt.ItemDataRole.UserRole,
+                {
+                    "page_id": result.page_id,
+                    "title": result.title,
+                    "url": result.url,
+                },
+            )
+            self.search_results.addItem(item)
 
         if not results:
             self.parent_status.setText("No results found.")
@@ -289,12 +320,15 @@ class MainWindow(QMainWindow):
         if not item:
             return
 
-        text = item.text()
-        if "(" not in text or not text.endswith(")"):
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, dict):
             return
 
-        page_id = text.rsplit("(", 1)[1][:-1]
-        title = text[: text.rfind("(")].strip()
+        page_id = str(data.get("page_id", ""))
+        title = str(data.get("title", "Untitled"))
+        if not page_id:
+            return
+
         self.selected_parent_id = page_id
         self.selected_parent_title = title
         self.parent_status.setText(f"Selected via search: {title} [{page_id}]")
@@ -306,19 +340,45 @@ class MainWindow(QMainWindow):
             self._show_warning("Enter a page URL or page ID.")
             return
 
-        parsed = self._extract_page_id(raw)
-        self.selected_parent_id = parsed
-        self.selected_parent_title = "Manual selection"
-        self.parent_status.setText(f"Selected manually: [{parsed}]")
+        client = self._build_notion_client()
+        if not client:
+            return
+
+        try:
+            parent = client.resolve_page_reference(raw)
+        except NotionClientError as exc:
+            self._show_warning(str(exc))
+            return
+
+        self.selected_parent_id = parent.page_id
+        self.selected_parent_title = parent.title
+        self.parent_status.setText(f"Selected manually: {parent.title} [{parent.page_id}]")
         self.statusBar().showMessage("Parent selected manually.")
 
-    def _extract_page_id(self, raw: str) -> str:
-        candidate = raw.split("?")[0].rstrip("/")
-        if "-" in candidate:
-            suffix = candidate.rsplit("-", 1)[-1]
-            if len(suffix) == 32:
-                return suffix
-        return candidate
+    def _create_test_child_page(self) -> None:
+        if not self.selected_parent_id:
+            self._show_warning("Select a parent page first.")
+            return
+
+        client = self._build_notion_client()
+        if not client:
+            return
+
+        title = self.test_child_title_input.text().strip()
+        if not title:
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            title = f"Notion Batch Importer - Test Page ({stamp})"
+
+        try:
+            created = client.create_child_page(parent_page_id=self.selected_parent_id, title=title)
+        except NotionClientError as exc:
+            self._show_warning(str(exc))
+            return
+
+        self.execution_log.append(
+            f"Created test page: {created.title} [{created.page_id}] {created.url}".strip()
+        )
+        self.statusBar().showMessage("Created test child page successfully.")
 
     def _open_file_dialog(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Select files")
@@ -333,6 +393,7 @@ class MainWindow(QMainWindow):
             if resolved in self.queued_files:
                 continue
             self.queued_files[resolved] = QueuedFile(path=resolved)
+            self.conversion_plans.pop(resolved, None)
             added += 1
 
         if added:
@@ -347,7 +408,9 @@ class MainWindow(QMainWindow):
         paths = list(self.queued_files.keys())
         for row in selected_rows:
             if row < len(paths):
-                self.queued_files.pop(paths[row], None)
+                file_path = paths[row]
+                self.queued_files.pop(file_path, None)
+                self.conversion_plans.pop(file_path, None)
 
         self._refresh_file_table()
         self.statusBar().showMessage(f"Removed {len(selected_rows)} file(s).")
@@ -356,6 +419,7 @@ class MainWindow(QMainWindow):
         if not self.queued_files:
             return
         self.queued_files.clear()
+        self.conversion_plans.clear()
         self._refresh_file_table()
         self.statusBar().showMessage("Queue cleared.")
 
@@ -377,25 +441,132 @@ class MainWindow(QMainWindow):
         if not self.selected_parent_id:
             self._show_warning("Select a parent page first.")
             return
-        if not self.token_input.text().strip():
-            self._show_warning("Enter a token first.")
+        client = self._build_notion_client()
+        if not client:
             return
 
+        try:
+            identity = client.test_connection()
+            parent = client.resolve_page_reference(self.selected_parent_id)
+        except NotionClientError as exc:
+            self._show_warning(str(exc))
+            return
+
+        blocks_mode_count = 0
+        attachment_mode_count = 0
+        continuation_page_count = 0
+        warning_count = 0
+        failed_count = 0
+        file_lines: list[str] = []
+
+        for queued in self.queued_files.values():
+            plan = plan_file_conversion(queued.path)
+            self.conversion_plans[queued.path] = plan
+            queued.planned_action = plan.planned_action
+
+            if plan.errors:
+                queued.status = "Failed"
+                failed_count += 1
+            elif plan.mode == "attachment":
+                queued.status = "Fallback"
+                attachment_mode_count += 1
+            else:
+                queued.status = "Dry-run OK"
+                blocks_mode_count += 1
+
+            continuation_page_count += plan.continuation_count
+            warning_count += len(plan.warnings)
+
+            line = f"- {queued.path.name}: {plan.summary}"
+            if plan.warnings:
+                line += f" Warnings: {len(plan.warnings)}."
+            if plan.errors:
+                line += f" Errors: {len(plan.errors)}."
+            file_lines.append(line)
+
+        self._refresh_file_table()
+
         lines = [
-            "Dry-run completed (M1 placeholder):",
-            f"- Parent page: {self.selected_parent_title or 'Unknown'} [{self.selected_parent_id}]",
+            "Dry-run completed (M3 parser pipeline):",
+            f"- Auth validated as: {identity}",
+            f"- Parent page: {parent.title} [{parent.page_id}]",
             f"- Files queued: {len(self.queued_files)}",
             "- Online validation: enabled by default",
-            "- Duplicate strategy: suffix naming (2), (3), ...",
-            "- Conversion/attachment rules to be implemented in M3",
+            f"- Block conversion files: {blocks_mode_count}",
+            f"- Attachment fallback files: {attachment_mode_count}",
+            f"- Continuation pages required: {continuation_page_count}",
+            f"- Files with parser errors: {failed_count}",
+            f"- Total warnings: {warning_count}",
+            "",
+            "Per-file plan:",
+            *file_lines,
         ]
         self.dry_run_output.setPlainText("\n".join(lines))
-        self.statusBar().showMessage("Dry-run completed (placeholder).")
+        self.statusBar().showMessage("Dry-run completed with parser plans.")
 
     def _start_upload(self) -> None:
-        self.execution_log.append("Upload not implemented in M1. Execution engine starts in M5.")
+        self.execution_log.append("Upload not implemented in M3. Execution engine starts in M5.")
         self.progress.setValue(0)
         self.statusBar().showMessage("Upload placeholder invoked.")
 
+    def _build_notion_client(self) -> NotionClient | None:
+        token = self.token_input.text().strip()
+        if not token:
+            self._show_warning("Enter a token first.")
+            return None
+
+        try:
+            return NotionClient(token=token)
+        except NotionClientError as exc:
+            self._show_warning(str(exc))
+            return None
+
     def _show_warning(self, message: str) -> None:
         QMessageBox.warning(self, "Notion Batch Importer", message)
+
+    def _show_token_setup_help(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Create a Notion Token")
+        dialog.resize(760, 480)
+
+        layout = QVBoxLayout(dialog)
+
+        intro = QLabel(
+            "Token field is empty. To continue, create an Internal Integration and copy its secret token."
+        )
+        intro.setWordWrap(True)
+
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setHtml(
+            f"""
+            <p><b>Official Notion docs:</b></p>
+            <ul>
+              <li><a href="{self.NOTION_AUTH_GUIDE_URL}">Authorization guide (internal integration flow)</a></li>
+              <li><a href="{self.NOTION_CREATE_INTEGRATION_DOC_URL}">Create a Notion integration</a></li>
+              <li><a href="{self.NOTION_AUTH_REFERENCE_URL}">Authentication API reference</a></li>
+            </ul>
+            <p><b>Direct Notion integration form:</b></p>
+            <p><a href="{self.NOTION_NEW_INTEGRATION_URL}">{self.NOTION_NEW_INTEGRATION_URL}</a></p>
+            <p>
+              After creating the integration, share your target parent page with it,
+              then paste the token in this app and click <b>Save Token</b>.
+            </p>
+            """
+        )
+
+        open_integration_button = QPushButton("Open New Integration Page")
+        open_integration_button.clicked.connect(lambda: self._open_url(self.NOTION_NEW_INTEGRATION_URL))
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        button_box.rejected.connect(dialog.reject)
+
+        layout.addWidget(intro)
+        layout.addWidget(browser)
+        layout.addWidget(open_integration_button)
+        layout.addWidget(button_box)
+
+        dialog.exec()
+
+    def _open_url(self, url: str) -> None:
+        QDesktopServices.openUrl(QUrl(url))
