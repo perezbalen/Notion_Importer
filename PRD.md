@@ -125,8 +125,7 @@ Notion UI import/upload is too manual for high-volume workflows. You need drag-a
 - Implement run report export.
 
 ### M6 - Packaging
-- Build Windows `.exe` (priority).
-- Prepare cross-platform packaging notes for macOS/Linux.
+- Build Windows `.exe`.
 
 ## 11) Acceptance Criteria (v1)
 - User can drag/drop 60-100 mixed files and run dry-run successfully.
